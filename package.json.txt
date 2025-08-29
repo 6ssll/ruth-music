@@ -1,0 +1,16 @@
+{
+  "name": "ruth-music",
+  "version": "1.0.0",
+  "main": "index.js",
+  "license": "MIT",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "discord.js": "^14.15.3",
+    "discord-player": "^6.6.9",
+    "@discord-player/extractor": "^4.5.1",
+    "@discordjs/voice": "^0.17.0",
+    "dotenv": "^16.3.1"
+  }
+}

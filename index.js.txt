@@ -1,0 +1,440 @@
+/*
+  Ruth Music Bot — single-file, cross‑platform music bot with a clean UI
+  Stack: Node 20+, discord.js v14, discord-player v6, @discord-player/extractor
+
+  ✅ Plays from: YouTube, Spotify, SoundCloud, Apple Music & more (via extractors)
+  ✅ Full control: play, pause, resume, stop, skip, seek, loop, shuffle, volume
+  ✅ Polished UI: rich embeds + control buttons (pause/resume, skip, stop, loop, shuffle, volume ±)
+  ✅ Queue system with thumbnails, progress bar & footer branding (© Ruth)
+  ✅ Guild‑scoped commands for instant availability
+  ✅ Optional server lock (restrict usage to specific GUILD IDs)
+
+  ───────────────────────────────────────────────────────────────────────────
+  Quick setup (terminal):
+
+    1) Create folder & file
+       mkdir ruth-music && cd ruth-music
+       npm init -y
+       npm install discord.js discord-player @discord-player/extractor @discordjs/voice
+
+    2) Create a .env file next to this script with:
+       TOKEN=YOUR_DISCORD_BOT_TOKEN
+       CLIENT_ID=YOUR_APPLICATION_CLIENT_ID
+       # Comma‑separated guild IDs to register slash commands to (and optionally enforce usage)
+       GUILD_IDS=123456789012345678,987654321098765432
+       # Optional: If set to "true", only these guilds can use the bot
+       ENFORCE_GUILD_LOCK=true
+       # Optional brand name for UI footers
+       BRAND=Ruth
+
+    3) Run the bot
+       node index.js
+
+  Note: Ensure the bot has permissions: View Channels, Send Messages, Embed Links,
+        Connect, Speak, Use External Emojis, and Move Members (if needed).
+*/
+
+import 'dotenv/config';
+import {
+  Client,
+  GatewayIntentBits,
+  Partials,
+  SlashCommandBuilder,
+  Routes,
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  EmbedBuilder,
+  REST,
+  PermissionFlagsBits,
+  inlineCode,
+} from 'discord.js';
+import { Player, useMainPlayer, QueryType } from 'discord-player';
+import { SpotifyExtractor, SoundCloudExtractor, AppleMusicExtractor, YoutubeiExtractor } from '@discord-player/extractor';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Config
+// ─────────────────────────────────────────────────────────────────────────────
+const TOKEN = process.env.TOKEN;
+const CLIENT_ID = process.env.CLIENT_ID;
+const GUILD_IDS = (process.env.GUILD_IDS || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+const ENFORCE_GUILD_LOCK = String(process.env.ENFORCE_GUILD_LOCK || 'false').toLowerCase() === 'true';
+const BRAND = process.env.BRAND || 'Ruth';
+
+if (!TOKEN || !CLIENT_ID || GUILD_IDS.length === 0) {
+  console.error('\n[SETUP] Missing env. Please set TOKEN, CLIENT_ID and GUILD_IDS in .env');
+  process.exit(1);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Client & Player setup
+// ─────────────────────────────────────────────────────────────────────────────
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildVoiceStates,
+    GatewayIntentBits.GuildMessages,
+    GatewayIntentBits.MessageContent,
+  ],
+  partials: [Partials.Channel],
+});
+
+const player = new Player(client, {
+  ytdlOptions: {
+    quality: 'highestaudio',
+    highWaterMark: 1 << 25,
+  },
+});
+
+// Register extractors
+await player.extractors.register(YoutubeiExtractor, {});
+await player.extractors.register(SpotifyExtractor, {});
+await player.extractors.register(SoundCloudExtractor, {});
+await player.extractors.register(AppleMusicExtractor, {});
+
+// Create a quick helper for brand footers
+const branded = (embed) => embed.setFooter({ text: `© ${BRAND}` });
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Slash commands
+// ─────────────────────────────────────────────────────────────────────────────
+const commands = [
+  new SlashCommandBuilder()
+    .setName('play')
+    .setDescription('تشغيل أغنية/قائمة من رابط أو بحث')
+    .addStringOption((o) =>
+      o.setName('query').setDescription('رابط أو اسم الأغنية/الفنان').setRequired(true)
+    ),
+  new SlashCommandBuilder().setName('pause').setDescription('إيقاف مؤقت'),
+  new SlashCommandBuilder().setName('resume').setDescription('استكمال التشغيل'),
+  new SlashCommandBuilder().setName('skip').setDescription('تخطي للمقطع التالي'),
+  new SlashCommandBuilder().setName('stop').setDescription('إيقاف وخروج من الروم'),
+  new SlashCommandBuilder().setName('queue').setDescription('عرض قائمة الانتظار'),
+  new SlashCommandBuilder()
+    .setName('seek')
+    .setDescription('الذهاب لوقت محدد في الأغنية')
+    .addStringOption((o) => o.setName('to').setDescription('مثال: 1:23 أو 83 ثانية').setRequired(true)),
+  new SlashCommandBuilder()
+    .setName('loop')
+    .setDescription('تكرار التشغيل')
+    .addStringOption((o) =>
+      o
+        .setName('mode')
+        .setDescription('اختيار وضع التكرار')
+        .addChoices(
+          { name: 'off', value: 'off' },
+          { name: 'track', value: 'track' },
+          { name: 'queue', value: 'queue' }
+        )
+        .setRequired(true)
+    ),
+  new SlashCommandBuilder().setName('shuffle').setDescription('خلط قائمة الانتظار'),
+  new SlashCommandBuilder()
+    .setName('volume')
+    .setDescription('تغيير مستوى الصوت')
+    .addIntegerOption((o) => o.setName('percent').setDescription('0 - 150').setRequired(true)),
+  new SlashCommandBuilder().setName('nowplaying').setDescription('المقطع الحالي + عناصر التحكم'),
+].map((c) => c.setDefaultMemberPermissions(PermissionFlagsBits.SendMessages));
+
+async function registerCommands() {
+  const rest = new REST({ version: '10' }).setToken(TOKEN);
+  for (const guildId of GUILD_IDS) {
+    await rest.put(Routes.applicationGuildCommands(CLIENT_ID, guildId), { body: commands });
+    console.log(`[CMD] Registered in guild ${guildId}`);
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// UI components
+// ─────────────────────────────────────────────────────────────────────────────
+const Controls = {
+  Pause: 'ruth:pause',
+  Resume: 'ruth:resume',
+  Skip: 'ruth:skip',
+  Stop: 'ruth:stop',
+  Loop: 'ruth:loop',
+  Shuffle: 'ruth:shuffle',
+  VolDown: 'ruth:voldown',
+  VolUp: 'ruth:volup',
+};
+
+function controlRow(queue) {
+  const isPaused = queue.node.isPaused();
+  const loopMode = queue.repeatMode; // 0 none, 1 track, 2 queue
+  const loopLabel = loopMode === 1 ? 'Loop: Track' : loopMode === 2 ? 'Loop: Queue' : 'Loop: Off';
+
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId(isPaused ? Controls.Resume : Controls.Pause)
+      .setLabel(isPaused ? 'Resume' : 'Pause')
+      .setStyle(ButtonStyle.Primary),
+    new ButtonBuilder().setCustomId(Controls.Skip).setLabel('Skip').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(Controls.Stop).setLabel('Stop').setStyle(ButtonStyle.Danger),
+    new ButtonBuilder().setCustomId(Controls.Loop).setLabel(loopLabel).setStyle(ButtonStyle.Success),
+    new ButtonBuilder().setCustomId(Controls.Shuffle).setLabel('Shuffle').setStyle(ButtonStyle.Secondary),
+  );
+}
+
+function volumeRow() {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId(Controls.VolDown).setLabel('Vol -').setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId(Controls.VolUp).setLabel('Vol +').setStyle(ButtonStyle.Secondary),
+  );
+}
+
+function msToTimestamp(ms) {
+  const totalSeconds = Math.floor(ms / 1000);
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+}
+
+function progressBar(current, total, size = 16) {
+  const ratio = total > 0 ? current / total : 0;
+  const filled = Math.round(ratio * size);
+  const bar = '▬'.repeat(Math.max(0, filled - 1)) + '🔘' + '▬'.repeat(Math.max(0, size - filled));
+  return bar;
+}
+
+function enforceGuild(interaction) {
+  if (!ENFORCE_GUILD_LOCK) return true;
+  return interaction.guild && GUILD_IDS.includes(interaction.guild.id);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Event wiring
+// ─────────────────────────────────────────────────────────────────────────────
+client.once('ready', async () => {
+  console.log(`[READY] Logged in as ${client.user.tag}`);
+  await registerCommands();
+  client.user.setPresence({ activities: [{ name: `${BRAND} • /play` }], status: 'online' });
+});
+
+// Player event: announce track start with UI controls
+player.events.on('playerStart', (queue, track) => {
+  const channel = queue.metadata?.channel;
+  if (!channel) return;
+  const embed = branded(
+    new EmbedBuilder()
+      .setColor(0x00AE86)
+      .setAuthor({ name: `${BRAND} Music` })
+      .setTitle(track.title || 'Now Playing')
+      .setURL(track.url ?? null)
+      .setThumbnail(track.thumbnail ?? null)
+      .addFields(
+        { name: 'Artist', value: track.author || 'Unknown', inline: true },
+        { name: 'Duration', value: track.duration || 'Live', inline: true },
+        { name: 'Requested by', value: track.requestedBy?.toString() || '—', inline: true },
+      )
+  );
+  channel.send({ embeds: [embed], components: [controlRow(queue), volumeRow()] }).catch(() => {});
+});
+
+player.events.on('playerError', (queue, error) => {
+  const channel = queue?.metadata?.channel;
+  channel?.send({ content: `⚠️ حصل خطأ: ${inlineCode(error.message.slice(0, 200))}` }).catch(() => {});
+});
+
+client.on('interactionCreate', async (interaction) => {
+  try {
+    if (interaction.isChatInputCommand()) {
+      if (!enforceGuild(interaction)) {
+        return interaction.reply({ content: '❌ البوت مقفول على سيرفرات محددة.', ephemeral: true });
+      }
+
+      const memberVc = interaction.member?.voice?.channel;
+      const meVc = interaction.guild?.members.me?.voice?.channel;
+
+      switch (interaction.commandName) {
+        case 'play': {
+          const query = interaction.options.getString('query', true);
+          if (!memberVc) return interaction.reply({ content: '🎧 ادخل روم صوت الأول.', ephemeral: true });
+          if (meVc && meVc.id !== memberVc.id) return interaction.reply({ content: 'أنا بالفعل في روم تاني.', ephemeral: true });
+
+          await interaction.deferReply();
+          const q = await player.nodes.create(interaction.guild, {
+            metadata: { channel: interaction.channel },
+            selfDeaf: true,
+            volume: 80,
+          });
+
+          try {
+            if (!q.connection) await q.connect(memberVc);
+          } catch (e) {
+            q.delete();
+            return interaction.editReply('❌ مش قادر أدخل الروم.');
+          }
+
+          const res = await player.search(query, {
+            requestedBy: interaction.user,
+            searchEngine: QueryType.AUTO,
+          });
+
+          if (!res || !res.tracks.length) {
+            return interaction.editReply('🙇‍♂️ ملقتش حاجة.
+');
+          }
+
+          if (res.playlist) q.addTrack(res.tracks);
+          else q.addTrack(res.tracks[0]);
+
+          if (!q.node.isPlaying()) await q.node.play();
+
+          const added = res.playlist ? `${res.tracks.length} مقطع من قائمة` : res.tracks[0].title;
+          return interaction.editReply(`✅ تم إضافة: **${added}**`);
+        }
+        case 'pause': {
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue || !queue.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          queue.node.pause();
+          return interaction.reply({ content: '⏸️ تم الإيقاف المؤقت.' });
+        }
+        case 'resume': {
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue || !queue.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          queue.node.resume();
+          return interaction.reply({ content: '▶️ تم الاستكمال.' });
+        }
+        case 'skip': {
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue || !queue.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          await queue.node.skip();
+          return interaction.reply({ content: '⏭️ تم التخطي.' });
+        }
+        case 'stop': {
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          queue.delete();
+          return interaction.reply({ content: '🛑 تم الإيقاف والخروج.' });
+        }
+        case 'queue': {
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue || (!queue.tracks.data.length && !queue.currentTrack)) {
+            return interaction.reply({ content: 'القائمة فاضية.', ephemeral: true });
+          }
+          const lines = [];
+          const current = queue.currentTrack;
+          if (current) lines.push(`**الآن:** ${current.title} — ${current.author}`);
+          queue.tracks.data.slice(0, 10).forEach((t, i) => {
+            lines.push(`${i + 1}. ${t.title} — ${t.author}`);
+          });
+          const embed = branded(new EmbedBuilder().setColor(0x00AE86).setTitle('قائمة الانتظار').setDescription(lines.join('\n')));
+          return interaction.reply({ embeds: [embed] });
+        }
+        case 'seek': {
+          const to = interaction.options.getString('to', true).trim();
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue || !queue.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+
+          // Parse mm:ss or seconds
+          let seconds = 0;
+          if (/^\d+:\d{1,2}$/.test(to)) {
+            const [m, s] = to.split(':').map(Number);
+            seconds = m * 60 + s;
+          } else if (/^\d+$/.test(to)) {
+            seconds = Number(to);
+          } else {
+            return interaction.reply({ content: 'صيغة غير صحيحة. استخدم 90 أو 1:30', ephemeral: true });
+          }
+          await queue.node.seek(seconds * 1000);
+          return interaction.reply({ content: `⏩ تم التقديم إلى ${msToTimestamp(seconds * 1000)}.` });
+        }
+        case 'loop': {
+          const mode = interaction.options.getString('mode', true);
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue || !queue.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          const map = { off: 0, track: 1, queue: 2 };
+          queue.setRepeatMode(map[mode] ?? 0);
+          return interaction.reply({ content: `🔁 وضع التكرار: **${mode}**` });
+        }
+        case 'shuffle': {
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue || !queue.tracks.data.length) return interaction.reply({ content: 'القائمة فاضية.', ephemeral: true });
+          queue.tracks.shuffle();
+          return interaction.reply({ content: '🔀 تم الخلط.' });
+        }
+        case 'volume': {
+          const p = interaction.options.getInteger('percent', true);
+          const queue = player.nodes.get(interaction.guildId);
+          if (!queue) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          const vol = Math.max(0, Math.min(150, p));
+          queue.node.setVolume(vol);
+          return interaction.reply({ content: `🔊 الصوت: **${vol}%**` });
+        }
+        case 'nowplaying': {
+          const queue = player.nodes.get(interaction.guildId);
+          const t = queue?.currentTrack;
+          if (!queue || !t) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          const pos = queue.node.getTimestamp();
+          const current = pos?.current?.value ?? 0;
+          const total = pos?.total?.value ?? t.durationMS ?? 0;
+          const embed = branded(
+            new EmbedBuilder()
+              .setColor(0x00AE86)
+              .setTitle(t.title)
+              .setURL(t.url ?? null)
+              .setThumbnail(t.thumbnail ?? null)
+              .setDescription(`${progressBar(current, total)}\n${msToTimestamp(current)} / ${msToTimestamp(total)}`)
+          );
+          return interaction.reply({ embeds: [embed], components: [controlRow(queue), volumeRow()] });
+        }
+      }
+    } else if (interaction.isButton()) {
+      // Button interactions
+      const queue = player.nodes.get(interaction.guildId);
+      switch (interaction.customId) {
+        case Controls.Pause:
+          if (!queue?.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          queue.node.pause();
+          return interaction.reply({ content: '⏸️ تم الإيقاف المؤقت.' });
+        case Controls.Resume:
+          if (!queue?.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          queue.node.resume();
+          return interaction.reply({ content: '▶️ تم الاستكمال.' });
+        case Controls.Skip:
+          if (!queue?.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          await queue.node.skip();
+          return interaction.reply({ content: '⏭️ تم التخطي.' });
+        case Controls.Stop:
+          if (!queue) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          queue.delete();
+          return interaction.reply({ content: '🛑 تم الإيقاف والخروج.' });
+        case Controls.Loop: {
+          if (!queue?.currentTrack) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          const next = queue.repeatMode === 0 ? 1 : queue.repeatMode === 1 ? 2 : 0;
+          queue.setRepeatMode(next);
+          const label = next === 1 ? 'Track' : next === 2 ? 'Queue' : 'Off';
+          return interaction.reply({ content: `🔁 Loop: **${label}**` });
+        }
+        case Controls.Shuffle:
+          if (!queue || !queue.tracks.data.length) return interaction.reply({ content: 'القائمة فاضية.', ephemeral: true });
+          queue.tracks.shuffle();
+          return interaction.reply({ content: '🔀 تم الخلط.' });
+        case Controls.VolDown: {
+          if (!queue) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          const newVol = Math.max(0, (queue.node.volume ?? 100) - 10);
+          queue.node.setVolume(newVol);
+          return interaction.reply({ content: `🔉 ${newVol}%` });
+        }
+        case Controls.VolUp: {
+          if (!queue) return interaction.reply({ content: 'مفيش حاجة شغالة.', ephemeral: true });
+          const newVol = Math.min(150, (queue.node.volume ?? 100) + 10);
+          queue.node.setVolume(newVol);
+          return interaction.reply({ content: `🔊 ${newVol}%` });
+        }
+      }
+    }
+  } catch (err) {
+    console.error('[Interaction Error]', err);
+    if (interaction.isRepliable()) {
+      interaction.reply({ content: '⚠️ حصل خطأ غير متوقع.', ephemeral: true }).catch(() => {});
+    }
+  }
+});
+
+client.login(TOKEN);
